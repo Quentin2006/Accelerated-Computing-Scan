@@ -11,6 +11,7 @@ operators, command-line flags and output code through [`common.cuh`](common.cuh)
 | `kogge-stone-double-buffering/` | Same, with two shared buffers (one `__syncthreads` per stride) | Full scan of any N; 256 elements per block |
 | `scan-scan-add/` | Warp-shuffle block scan → scan block totals → add offsets | Full scan of any N; 256 elements per block |
 | `register-tiling/` | 8 elements per thread in registers + block scan | Full scan of any N (bounds-checked) |
+| `inter-block-scan/` | Register-tiled block scan, chained to the previous block through a flag (single pass, dynamic block IDs) | Full scan of any N; 2048 elements per block |
 | `cub/` | `cub::DeviceScan::InclusiveScan` (PMPP 11.11) | Library baseline: the reference output and speed the others are compared against |
 
 ## Benchmark one kernel
@@ -88,7 +89,13 @@ uv run bench.py                        # default: 40 sizes from 1 to 2^24 (about
 uv run bench.py --points 8 --max 65536 # fewer, smaller sizes
 uv run bench.py --range 1 5000 7       # N in range(1, 5000, 7)
 uv run bench.py --range 2049 2050      # just N = 2049
+uv run bench.py --kernels inter-block-scan  # re-time one kernel, keep the other CSVs
 ```
+
+`--kernels` picks which kernels are timed (default: all). Only those are built, checked and
+have their `results.csv` cleared and rewritten, so the other kernels' CSVs are kept. CUB is
+always built and run as the reference, but appends timings only when it is one of the picked
+kernels.
 
 Only `add` is timed. By default it sweeps `--points 40` sizes, log-spaced from 1 to
 `--max 16777216` (2^24), and rounds each one to an odd number so runs land in the middle of a
@@ -104,7 +111,8 @@ the scan at a block boundary gets a visibly wrong answer; `max`/`min` use `3,1,4
 
 For every run the script:
 
-1. runs `make clean` and `make` in every directory, one at a time, and deletes each `<dir>/results.csv`;
+1. runs `make clean` and `make` in CUB's directory and each picked kernel's, one at a time, and
+   deletes each picked kernel's `<dir>/results.csv`;
 2. for each timed N, runs `cub/scan.out`, then every other kernel, with `BENCH_CSV=results.csv`,
    so each run appends its timing to its own directory's CSV; the correctness-only runs use
    the same commands without `BENCH_CSV`;
@@ -123,16 +131,16 @@ other's timings.
 and no `nvcc`, so it runs wherever the CSVs are committed.
 
 ```bash
-uv run graph.py   # the 15 PNGs; exit 1 if there is nothing to graph
+uv run graph.py   # the 17 PNGs; exit 1 if there is nothing to graph
 ```
 
-Each figure's title names the GPU. There are 15 timing PNGs: five in `graphs/` that put every
+Each figure's title names the GPU. There are 17 timing PNGs: five in `graphs/` that put every
 kernel on one panel, and a `runtime.png` and `bandwidth.png` in each `<kernel>/` directory next
 to the implementation.
 
 The colour and shape of a kernel are the same in every figure: CUB blue circle, Kogge-Stone
 orange square, Kogge-Stone-double-buffering green triangle, scan-scan-add red diamond,
-register-tiling purple cross.
+register-tiling purple cross, inter-block-scan brown plus.
 
 | File | What it shows, and how to read it |
 |---|---|

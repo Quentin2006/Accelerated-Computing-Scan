@@ -10,6 +10,11 @@ uv run bench.py                        # 40 odd sizes from 1 to 2^24 (about 10 m
 uv run bench.py --points 8 --max 65536 # fewer, smaller sizes
 uv run bench.py --range 1 5000 7       # N in range(1, 5000, 7)
 uv run bench.py --range 2049 2050      # just N = 2049
+uv run bench.py --kernels inter-block-scan  # re-time one kernel, keep the other CSVs
+
+--kernels picks which kernels are timed; only their CSVs are cleared and
+rewritten. CUB always runs, as the reference the others are checked against,
+but records timings only when it is one of the picked kernels.
 
 Only add is timed. The other operators are still checked against CUB, with no
 timing recorded, at sizes that hit every edge a block scan has:
@@ -29,6 +34,7 @@ KERNELS = [
     "kogge-stone-double-buffering",
     "scan-scan-add",
     "register-tiling",
+    "inter-block-scan",
 ]
 ALL_KERNELS = [REFERENCE, *KERNELS]
 CSV_NAME = "results.csv"
@@ -68,10 +74,14 @@ def build_sizes(points: int, max_n: int) -> list[int]:
     return sizes
 
 
-def build() -> None:
-    """make clean, make, and start each CSV fresh"""
+def build(timed: list[str]) -> None:
+    """make clean and make CUB and every timed kernel, and start the timed
+    kernels' CSVs fresh. CUB is always built, as the reference; its CSV is
+    only cleared when it is timed too."""
     for kernel in ALL_KERNELS:
-        if os.path.exists(f"{kernel}/{CSV_NAME}"):
+        if kernel != REFERENCE and kernel not in timed:
+            continue
+        if kernel in timed and os.path.exists(f"{kernel}/{CSV_NAME}"):
             os.remove(f"{kernel}/{CSV_NAME}")
         subprocess.run(["make", "-s", "-C", kernel, "clean", "all"], check=True)
 
@@ -111,18 +121,20 @@ def compare(got: np.ndarray | None, want: np.ndarray) -> str | None:
     return None
 
 
-def run_and_check(sizes: list[int]) -> int:
-    """Build, run and compare every kernel on add (timed) and the other
-    operators (checked only). 1 if any kernel failed, else 0."""
-    build()
+def run_and_check(sizes: list[int], timed: list[str]) -> int:
+    """Build, run and compare the `timed` kernels on add (timed) and the other
+    operators (checked only). CUB runs every case as the reference and records
+    only if it is in `timed`. 1 if any kernel failed, else 0."""
+    build(timed)
 
-    failures: dict[str, list[str]] = {kernel: [] for kernel in KERNELS}
-    cases: dict[str, int] = {kernel: 0 for kernel in KERNELS}
+    checked = [kernel for kernel in KERNELS if kernel in timed]
+    failures: dict[str, list[str]] = {kernel: [] for kernel in checked}
+    cases: dict[str, int] = {kernel: 0 for kernel in checked}
 
     def check(want: np.ndarray, op: str, n: int, record: bool) -> None:
-        """Compare every kernel with CUB's output; `record` says whether this
-        case is timed and appends a CSV row."""
-        for kernel in KERNELS:
+        """Compare every checked kernel with CUB's output; `record` says
+        whether this case is timed and appends a CSV row."""
+        for kernel in checked:
             cases[kernel] += 1
             problem = compare(run_scan(kernel, op, n, record=record), want)
             if problem is not None:
@@ -135,13 +147,13 @@ def run_and_check(sizes: list[int]) -> int:
     runs += [(op, n, False) for op in CHECK_OPS for n in CHECK_SIZES]
 
     for op, n, record in runs:
-        want = run_scan(REFERENCE, op, n, record=record)
+        want = run_scan(REFERENCE, op, n, record=record and REFERENCE in timed)
         if want is None:
             print(f"{REFERENCE} crashed on {op} N={n}; can't check the others")
             return 1
         check(want, op, n, record)
 
-    for kernel in KERNELS:
+    for kernel in checked:
         for failure in failures[kernel][:MAX_FAILS_SHOWN]:
             print(failure)
         passed = cases[kernel] - len(failures[kernel])
@@ -177,6 +189,15 @@ def main() -> int:
         help="largest size for the log-spaced sweep, nudged down to odd "
         f"(default: {DEFAULT_MAX})",
     )
+    p.add_argument(
+        "--kernels",
+        nargs="+",
+        choices=ALL_KERNELS,
+        default=ALL_KERNELS,
+        metavar="KERNEL",
+        help="kernels to time; only their CSVs are rewritten "
+        f"(default: all of {', '.join(ALL_KERNELS)})",
+    )
     args = p.parse_args()
 
     if args.range is not None:
@@ -190,7 +211,7 @@ def main() -> int:
             p.error("--max must be at least 1")
         sizes = build_sizes(args.points, args.max)
 
-    status = run_and_check(sizes)
+    status = run_and_check(sizes, args.kernels)
     print("next: uv run graph.py  # graph these CSVs")
     return status
 

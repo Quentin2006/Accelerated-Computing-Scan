@@ -6,7 +6,7 @@
 compare all kernels on add, and a runtime and bandwidth next to each
 implementation.
 
-uv run graph.py   # write the 15 PNGs; exit 1 if there is nothing to graph
+uv run graph.py   # write the 17 PNGs; exit 1 if there is nothing to graph
 
 Reading the CSVs needs no GPU and no nvcc, so this runs wherever they are
 committed. Run it after `uv run bench.py` has recorded the timings.
@@ -38,6 +38,7 @@ KERNELS = [
     "kogge-stone-double-buffering",
     "scan-scan-add",
     "register-tiling",
+    "inter-block-scan",
 ]
 ALL_KERNELS = [REFERENCE, *KERNELS]
 CSV_NAME = "results.csv"
@@ -55,6 +56,7 @@ MARKERS = {
     "kogge-stone-double-buffering": "^",
     "scan-scan-add": "D",
     "register-tiling": "X",
+    "inter-block-scan": "P",
 }
 
 
@@ -192,10 +194,11 @@ def draw_roofline(
         return []
 
     # A fixed, sensible window: every kernel's intensity sits at one of two
-    # values (0.0625 for the ~16N movers, 0.125 for CUB's one pass), so two
+    # values (0.0625 for the ~16N movers, 0.125 for the one-pass scans, CUB
+    # and inter-block-scan), so two
     # ticks name every cluster, and the minor labels matplotlib would add
     # on a log axis this narrow stay off.
-    xlim = (0.04, 0.2)
+    xlim = (0.04, 32)
     ax.set_xlim(*xlim)
     ax.set_xticks([0.0625, 0.125], ["0.0625", "0.125"])
     ax.xaxis.set_minor_formatter(NullFormatter())
