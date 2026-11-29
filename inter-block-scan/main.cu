@@ -7,7 +7,7 @@
 #include "../common.cuh" // BINOP, binop, identity, CLI flags, output
 //#define SEG_SIZE 256
 #define BLOCK_DIM 256
-#define COARSE_FACTOR 8
+#define COARSE_FACTOR 16
 #define WARP_SIZE 32
 #define NUM_WARPS (BLOCK_DIM/WARP_SIZE)
 
