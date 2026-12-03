@@ -59,7 +59,7 @@ At 2^28 elements the last line is about 3 GB, so redirect stdout (`> /dev/null`)
 want timings; `BENCH_CSV` still records them. Example (exact numbers vary; values cut short):
 
 ```
-[bench] NVIDIA GeForce RTX 3060 Ti  sm_86  38 SMs  L2 3.0 MB  peak 448.1 GB/s  17510.4 GFLOP/s (FP32)  ridge 39.1 FLOP/B
+[bench] NVIDIA GeForce RTX 3060 Ti  sm_86  38 SMs  L2 3.0 MB  smem 48 KB/block (99 KB opt-in), 100 KB/SM  peak 448.1 GB/s  17510.4 GFLOP/s (FP32)  ridge 39.1 FLOP/B
 [bench] register-tiling          N=16777216    median    0.3164 ms (min 0.3154, sd 0.0819, 20 reps)    424.18 GB/s ( 94.7% peak)     53.02 GFLOP/s  AI 0.125 FLOP/B  | est   424.18 GB/s    135.28 GFLOP/s  AI 0.319 FLOP/B
 1,2,3,4,5,6,7,8,9,10,...
 ```

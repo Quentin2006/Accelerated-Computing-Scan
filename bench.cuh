@@ -145,6 +145,10 @@ struct DeviceInfo {
   std::string name = "cpu";
   int cc_major = 0, cc_minor = 0, sm_count = 0;
   size_t l2_bytes = 0;
+  // shared memory limits: per block for static (__shared__ float a[K])
+  // arrays, per block for dynamic shared memory a kernel opts in to with
+  // cudaFuncSetAttribute, and the total one SM has for its resident blocks
+  size_t smem_per_block = 0, smem_per_block_optin = 0, smem_per_sm = 0;
   double peak_gbs = 0; // theoretical DRAM bandwidth, GB/s (1e9 bytes)
   double peak_gflops =
       0; // theoretical FP32 throughput (FMA = 2 FLOPs), GFLOP/s
@@ -241,9 +245,19 @@ inline const DeviceInfo &gpu_info() {
   CUDA_CHECK(cudaDeviceGetAttribute(&mem_khz, cudaDevAttrMemoryClockRate, dev));
   CUDA_CHECK(
       cudaDeviceGetAttribute(&bus_bits, cudaDevAttrGlobalMemoryBusWidth, dev));
+  int smem_block = 0, smem_optin = 0, smem_sm = 0;
+  CUDA_CHECK(cudaDeviceGetAttribute(&smem_block,
+                                    cudaDevAttrMaxSharedMemoryPerBlock, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(
+      &smem_optin, cudaDevAttrMaxSharedMemoryPerBlockOptin, dev));
+  CUDA_CHECK(cudaDeviceGetAttribute(
+      &smem_sm, cudaDevAttrMaxSharedMemoryPerMultiprocessor, dev));
 
   info.sm_count = sms;
   info.l2_bytes = (size_t)l2;
+  info.smem_per_block = (size_t)smem_block;
+  info.smem_per_block_optin = (size_t)smem_optin;
+  info.smem_per_sm = (size_t)smem_sm;
   // DDR: two transfers per reported memory clock.
   info.peak_gbs = 2.0 * mem_khz * 1e3 * (bus_bits / 8.0) / 1e9;
   // One FMA (2 FLOPs) per FP32 lane per cycle at the max (boost) clock.
@@ -323,9 +337,12 @@ inline void print_device(FILE *out = stdout) {
   const DeviceInfo &d = gpu_info();
   std::fprintf(out,
                "[bench] %s  sm_%d%d  %d SMs  L2 %.1f MB  "
+               "smem %zu KB/block (%zu KB opt-in), %zu KB/SM  "
                "peak %.1f GB/s  %.1f GFLOP/s (FP32)  ridge %.1f FLOP/B\n",
                d.name.c_str(), d.cc_major, d.cc_minor, d.sm_count,
-               d.l2_bytes / 1048576.0, d.peak_gbs, d.peak_gflops,
+               d.l2_bytes / 1048576.0, d.smem_per_block / 1024,
+               d.smem_per_block_optin / 1024, d.smem_per_sm / 1024,
+               d.peak_gbs, d.peak_gflops,
                d.peak_gbs > 0 ? d.peak_gflops / d.peak_gbs : 0.0);
 #else
   std::fprintf(out, "[bench] cpu (no peak figures)\n");
