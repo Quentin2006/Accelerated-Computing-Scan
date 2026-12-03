@@ -29,7 +29,7 @@ from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, NullFormatter
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
 
 REFERENCE = "cub"  # library scan the others are checked against
 KERNELS = [
@@ -58,6 +58,17 @@ MARKERS = {
     "register-tiling": "X",
     "inter-block-scan": "P",
 }
+# How many distinct N the roofline plots: the smallest, the largest and evenly
+# spaced (in log N) sizes between. All of them would pile up in two columns.
+ROOFLINE_SIZES = 12
+# The two intensities the kernels are built to: useful work (N-1 ops, so about
+# 1 per element) over the DRAM bytes each design moves. Small N sit left of
+# their line, where N-1 and per-block overheads still count. Each label's side
+# of its line keeps the two labels apart.
+INTENSITIES = [
+    (1 / 16, "16N bytes: three launches", "left"),
+    (1 / 8, "8N bytes: one pass", "right"),
+]
 
 
 @dataclass(frozen=True)
@@ -115,9 +126,9 @@ def roof(peak_gbs: float, peak_gflops: float, ai: np.ndarray) -> np.ndarray:
 
 
 def draw_ceiling(ax: Axes, points: list[Row], xlim: tuple[float, float]) -> list[Line2D]:
-    """The machine's ceiling across xlim. Returns the extra legend handles: the
-    ceiling and, as text only, its ridge point (which this x window never
-    reaches, so there is no marker to draw)."""
+    """The machine's ceiling across xlim, with an x at its ridge point when
+    the ridge is inside xlim. Returns the extra legend handles: the ceiling
+    and the ridge."""
     peaks = machine_peaks(points)
     if peaks is None:
         return []  # no driver peaks in the CSV: points only
@@ -132,6 +143,8 @@ def draw_ceiling(ax: Axes, points: list[Row], xlim: tuple[float, float]) -> list
         linewidth=1.5,
         color=NEUTRAL,
     )
+    if xlim[0] <= ridge_ai <= xlim[1]:
+        ax.plot(ridge_ai, peak_gflops, marker="x", markersize=8, color="black")
     return [
         Line2D(
             [],
@@ -153,11 +166,47 @@ def draw_ceiling(ax: Axes, points: list[Row], xlim: tuple[float, float]) -> list
     ]
 
 
+def roofline_sizes(series: dict[str, list[Row]]) -> set[float]:
+    """A few distinct N for the roofline, from the sizes that were run: the
+    smallest and largest N > 1 and evenly spaced (in log N) sizes between,
+    ROOFLINE_SIZES in all. Each target takes the nearest N that was run, so
+    with a sweep coarser than the targets some collide and fewer are left."""
+    ns = sorted({r.n for rows in series.values() for r in rows if r.n > 1})
+    if not ns:
+        return set()
+    logs = np.log(ns)
+    targets = np.geomspace(ns[0], ns[-1], ROOFLINE_SIZES)
+    return {ns[int(np.argmin(np.abs(logs - np.log(t))))] for t in targets}
+
+
+def draw_intensities(ax: Axes) -> None:
+    """A dotted vertical line at each design's intensity, labelled up the
+    line: the 16N label on its left, the 8N label on its right, so the two
+    never overlap."""
+    for ai, label, side in INTENSITIES:
+        ax.axvline(ai, color=NEUTRAL, linestyle=":", linewidth=1.2, zorder=1)
+        ax.annotate(
+            f"{label}, AI {ai:g}",
+            xy=(ai, 0.98),
+            xycoords=ax.get_xaxis_transform(),  # x in data, y in axes fraction
+            xytext=(-6 if side == "left" else 6, 0),  # clear of the markers
+            textcoords="offset points",
+            rotation=90,
+            ha="right" if side == "left" else "left",
+            va="top",
+            fontsize=8,
+            color=NEUTRAL,
+            # the roof crosses both labels; it passes behind them
+            bbox={"boxstyle": "square,pad=0.1", "facecolor": "white", "edgecolor": "none"},
+        )
+
+
 def draw_roofline(
     ax: Axes, series: dict[str, list[Row]], extent: tuple[float, float] | None
 ) -> list[Line2D]:
-    """Every N > 1 on add: x is the minimum ops per estimated byte moved,
-    colour means N, marker shape means kernel.
+    """A few distinct N > 1 on add (roofline_sizes): x is the minimum ops per
+    estimated byte moved, colour means N, marker shape means kernel. Dotted
+    lines mark the two intensities the kernels are built to.
 
     Returns the extra legend handles (ceiling, ridge)."""
     ax.set_xscale("log")
@@ -165,6 +214,7 @@ def draw_roofline(
     ax.set_xlabel("arithmetic intensity (FLOP/B, estimated traffic)")
     ax.set_ylabel("useful GFLOP/s")
 
+    sizes = roofline_sizes(series)
     points: list[Row] = []
     if extent is not None:
         norm = LogNorm(vmin=extent[0], vmax=extent[1])
@@ -172,7 +222,10 @@ def draw_roofline(
             at = [
                 r
                 for r in rows
-                if r.n > 1 and r.est_bytes > 0 and r.flops > 0 and r.gflops > 0
+                if r.n in sizes
+                and r.est_bytes > 0
+                and r.flops > 0
+                and r.gflops > 0
             ]
             if not at:
                 continue
@@ -193,20 +246,23 @@ def draw_roofline(
         no_data(ax, OP)
         return []
 
-    # A fixed, sensible window: every kernel's intensity sits at one of two
-    # values (0.0625 for the ~16N movers, 0.125 for the one-pass scans, CUB
-    # and inter-block-scan), so two
-    # ticks name every cluster, and the minor labels matplotlib would add
-    # on a log axis this narrow stay off.
-    xlim = (0.04, 32)
+    # A fixed window from left of the smallest N's points (whose intensity
+    # drifts down to ~0.03, see INTENSITIES) to just past the ridge, so the
+    # whole roof, both slopes, is in view. Labelled ticks at 1, 2 and 5 per
+    # decade; unlabelled tick marks at the rest.
+    xlim = (0.02, 32)
     ax.set_xlim(*xlim)
-    ax.set_xticks([0.0625, 0.125], ["0.0625", "0.125"])
+    ax.xaxis.set_major_locator(LogLocator(base=10, subs=(1, 2, 5), numticks=20))
+    ax.xaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"{value:g}"))
+    ax.xaxis.set_minor_locator(
+        LogLocator(base=10, subs=(3, 4, 6, 7, 8, 9), numticks=20)
+    )
     ax.xaxis.set_minor_formatter(NullFormatter())
+    draw_intensities(ax)
 
-    # The y axis covers the points and the ceiling over the visible x range:
-    # across it the roof climbs from peak GB/s x 0.04 to peak GB/s x 0.2, so
-    # it sits just above the data there even though the compute peak is far
-    # away. Plain numbers on the majors, nothing on the minors.
+    # The y axis covers the points and the ceiling over the visible x range,
+    # up to the compute peak at the right edge. Plain numbers on the majors,
+    # nothing on the minors.
     ys = [r.gflops for r in points]
     peaks = machine_peaks(points)
     if peaks is not None:
