@@ -4,12 +4,15 @@
 # ///
 """Graph every <kernel>/results.csv that exists: five figures in graphs/ that
 compare all kernels on add, and a runtime and bandwidth next to each
-implementation.
+implementation. If tile_sweep.py has written inter-block-scan/tile-sweep.csv,
+also graphs/tile-sweep.png: inter-block-scan's time against its tile size.
 
-uv run graph.py   # write the 17 PNGs; exit 1 if there is nothing to graph
+uv run graph.py   # write the 17 PNGs (18 with the tile sweep); exit 1 if
+                  # there is nothing to graph
 
 Reading the CSVs needs no GPU and no nvcc, so this runs wherever they are
-committed. Run it after `uv run bench.py` has recorded the timings.
+committed. Run it after `uv run bench.py` (and `uv run tile_sweep.py`) has
+recorded the timings.
 """
 
 import csv
@@ -29,7 +32,8 @@ from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
-from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter
+from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLocator
+from matplotlib.typing import LineStyleType
 
 REFERENCE = "cub"  # library scan the others are checked against
 KERNELS = [
@@ -69,6 +73,15 @@ INTENSITIES = [
     (1 / 16, "16N bytes: three launches", "left"),
     (1 / 8, "8N bytes: one pass", "right"),
 ]
+# The tile sweep (tile_sweep.py): inter-block-scan built at several tile
+# sizes, with CUB and register-tiling timed at the same N as references.
+SWEEP_KERNEL = "inter-block-scan"
+SWEEP_CSV = Path(SWEEP_KERNEL) / "tile-sweep.csv"
+SWEEP_REFERENCES: dict[str, LineStyleType] = {REFERENCE: "--", "register-tiling": ":"}
+# The hand-off model, time = blocks x time per hand-off, is fitted to and
+# drawn over only the runs with at least this many blocks. With fewer, launch
+# latency and one block's own scan are most of the time.
+CHAIN_BLOCKS = 64
 
 
 @dataclass(frozen=True)
@@ -89,23 +102,57 @@ class Row:
     est_bytes: float
 
 
+def parse_row(record: dict[str, str]) -> Row:
+    """The Row in one CSV record (as csv.DictReader gives it)."""
+    values: dict[str, Any] = {
+        field.name: record[field.name]
+        if field.type is str
+        else float(record[field.name])
+        for field in fields(Row)
+    }
+    return Row(**values)
+
+
 def load_results(kernel: str) -> list[Row] | None:
     """Every row of <kernel>/results.csv, or None if it is missing or empty."""
     path = Path(kernel) / CSV_NAME
     if not path.exists():
         return None
-    rows: list[Row] = []
     with path.open(newline="") as f:
         # device names hold commas, so let the csv module handle the quoting
-        for record in csv.DictReader(f):
-            values: dict[str, Any] = {
-                field.name: record[field.name]
-                if field.type is str
-                else float(record[field.name])
-                for field in fields(Row)
-            }
-            rows.append(Row(**values))
+        rows = [parse_row(record) for record in csv.DictReader(f)]
     return rows or None
+
+
+@dataclass(frozen=True)
+class SweepRow:
+    """One add timing from tile_sweep.py. factor and tile are the
+    COARSE_FACTOR and elements per block it was built with, or None for a
+    reference kernel timed at the same N."""
+
+    kernel: str
+    factor: int | None
+    tile: int | None
+    row: Row
+
+
+def load_sweep() -> list[SweepRow] | None:
+    """Every add row of the tile sweep's CSV, or None if it is missing or has
+    none."""
+    if not SWEEP_CSV.exists():
+        return None
+    with SWEEP_CSV.open(newline="") as f:
+        sweep = [
+            SweepRow(
+                kernel=record["kernel"],
+                factor=int(record["coarse_factor"]) if record["coarse_factor"] else None,
+                tile=int(record["tile"]) if record["tile"] else None,
+                row=parse_row(record),
+            )
+            for record in csv.DictReader(f)
+            if record["op"] == OP
+        ]
+    return sweep or None
 
 
 def no_data(ax: Axes, what: str) -> None:
@@ -524,6 +571,111 @@ def write_shared_figures(
     save(fig, out / "roofline.png")
 
 
+def blocks(n: float, tile: int) -> int:
+    """How many blocks a scan of n elements takes at this tile size."""
+    return -(-int(n) // tile)
+
+
+def hand_off_ms(tiled: list[SweepRow]) -> float | None:
+    """The time per hand-off (ms) that best fits time = blocks x hand-off,
+    over the runs with at least CHAIN_BLOCKS blocks: the geometric mean of
+    time / blocks, so a run counts the same at any N. None without such
+    runs."""
+    ratios = [
+        s.row.median_ms / blocks(s.row.n, s.tile)
+        for s in tiled
+        if s.tile is not None and blocks(s.row.n, s.tile) >= CHAIN_BLOCKS
+    ]
+    return float(np.exp(np.mean(np.log(ratios)))) if ratios else None
+
+
+def tile_sweep_figure(sweep: list[SweepRow]) -> Figure:
+    """inter-block-scan's median time against tile size, one line per N.
+    Each N's CUB and register-tiling times are horizontal lines in its
+    colour, and the fitted hand-off model is drawn where it applies."""
+    fig, ax = single_panel()
+    device = device_names({"sweep": [s.row for s in sweep]})
+    fig.suptitle(f"{SWEEP_KERNEL}, add: median time against tile size on {device}")
+    ax.set_xscale("log", base=2)
+    ax.set_yscale("log")
+    ax.set_xlabel("tile size (elements per block, C = COARSE_FACTOR)")
+    ax.set_ylabel("median time (ms)")
+    add_runtime_note(fig)
+
+    tiled = [s for s in sweep if s.kernel == SWEEP_KERNEL and s.tile is not None]
+    if not tiled:
+        no_data(ax, "tile sweep")
+        return fig
+    factors: dict[int, int] = {}  # tile size -> its COARSE_FACTOR
+    for s in tiled:
+        if s.tile is not None and s.factor is not None:
+            factors[s.tile] = s.factor
+    tiles = sorted(factors)
+    hand_off = hand_off_ms(tiled)
+
+    handles: list[Line2D] = []
+    for i, n in enumerate(sorted({s.row.n for s in tiled})):
+        color = f"C{i}"
+        at = sorted((s for s in tiled if s.row.n == n), key=lambda s: s.tile or 0)
+        errs = [runtime_error(s.row) for s in at]
+        ax.errorbar(
+            [s.tile for s in at],
+            [s.row.median_ms for s in at],
+            yerr=np.array([[down for down, _ in errs], [up for _, up in errs]]),
+            fmt=f"{MARKERS[SWEEP_KERNEL]}-",
+            markersize=6,
+            linewidth=1.4,
+            capsize=2,
+            color=color,
+            zorder=3,
+        )
+        handles.append(
+            Line2D([], [], marker=MARKERS[SWEEP_KERNEL], color=color, label=f"N = {int(n):,}")
+        )
+        for kernel, style in SWEEP_REFERENCES.items():
+            for s in sweep:
+                if s.kernel == kernel and s.row.n == n:
+                    ax.axhline(
+                        s.row.median_ms, color=color, linestyle=style, linewidth=1, alpha=0.8
+                    )
+        fit = [tile for tile in tiles if blocks(n, tile) >= CHAIN_BLOCKS]
+        if hand_off is not None and len(fit) >= 2:
+            ax.plot(
+                fit,
+                [hand_off * blocks(n, tile) for tile in fit],
+                linestyle="-.",
+                linewidth=1,
+                color=color,
+                alpha=0.8,
+            )
+
+    for kernel, style in SWEEP_REFERENCES.items():
+        handles.append(
+            Line2D([], [], linestyle=style, color=NEUTRAL, label=f"{kernel}, same N")
+        )
+    if hand_off is not None:
+        handles.append(
+            Line2D(
+                [],
+                [],
+                linestyle="-.",
+                color=NEUTRAL,
+                label=f"model: blocks × {hand_off * 1000:.2f} µs\n"
+                f"(fitted where blocks ≥ {CHAIN_BLOCKS})",
+            )
+        )
+
+    # One labelled tick per tile size swept, with its C under it, and a
+    # little room either side so the end markers clear the frame.
+    ax.set_xlim(tiles[0] / 1.4, tiles[-1] * 1.4)
+    ax.set_xticks(tiles, [f"{tile:,}\nC={factors[tile]}" for tile in tiles])
+    ax.xaxis.set_minor_locator(NullLocator())
+    ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _pos: f"{value:g}"))
+    ax.yaxis.set_minor_formatter(NullFormatter())
+    fig.legend(handles=handles, loc="outside right center", fontsize=9)
+    return fig
+
+
 def write_kernel_figures(
     kernel: str,
     rows: list[Row],
@@ -552,17 +704,27 @@ def main() -> int:
             continue
         series[kernel] = adds
 
-    if not series:
-        print(f"nothing to graph: no {OP} rows in any {CSV_NAME} file")
-        return 1
+    if series:
+        # One N colour scale for the roofline, and one time scale for the
+        # per-kernel runtime figures, so figures of different kernels compare.
+        extent = n_extent(series)
+        ylim = runtime_limits(series)
+        write_shared_figures(series, extent)
+        for kernel, rows in series.items():
+            write_kernel_figures(kernel, rows, ylim)
+    else:
+        print(f"no {OP} rows in any {CSV_NAME} file")
 
-    # One N colour scale for the roofline, and one time scale for the
-    # per-kernel runtime figures, so figures of different kernels compare.
-    extent = n_extent(series)
-    ylim = runtime_limits(series)
-    write_shared_figures(series, extent)
-    for kernel, rows in series.items():
-        write_kernel_figures(kernel, rows, ylim)
+    sweep = load_sweep()
+    if sweep is not None:
+        Path(GRAPH_DIR).mkdir(parents=True, exist_ok=True)
+        save(tile_sweep_figure(sweep), Path(GRAPH_DIR) / "tile-sweep.png")
+    else:
+        print(f"skipping the tile sweep: no {OP} rows in {SWEEP_CSV}")
+
+    if not series and sweep is None:
+        print("nothing to graph")
+        return 1
     return 0
 
 

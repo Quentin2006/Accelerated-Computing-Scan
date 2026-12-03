@@ -7,7 +7,15 @@
 #include "../common.cuh" // BINOP, binop, identity, CLI flags, output
 //#define SEG_SIZE 256
 #define BLOCK_DIM 256
+// Elements per thread; a tile is COARSE_FACTOR * BLOCK_DIM elements. A build
+// can set it (make EXTRA=-DCOARSE_FACTOR=32), which is how tile_sweep.py
+// times several tile sizes. At most 46: buffer_s and threadOps must fit in
+// 48 KB of static shared memory.
+#ifndef COARSE_FACTOR
 #define COARSE_FACTOR 16
+#endif
+static_assert(COARSE_FACTOR >= 1 && COARSE_FACTOR <= 46,
+              "COARSE_FACTOR must be 1..46 (48 KB static shared memory)");
 #define WARP_SIZE 32
 #define NUM_WARPS (BLOCK_DIM/WARP_SIZE)
 
@@ -213,20 +221,21 @@ int main(int argc, char** argv) {
                                    flags_d, numElements, args.op);
     });
     // BENCH: credited work is the scan minimum (8N bytes, N-1 ops).
-    // Estimate, with S = 2048 elements per tile and G = gd tiles:
+    // Estimate, with C = COARSE_FACTOR, T = C*256 elements per tile and
+    // G = gd tiles:
     //   bytes: src read once and dst written once (8N). Per tile, the
     //          hand-off adds the counter fetch_add (8), polling the previous
     //          flag (4), reading the previous partial op (4), writing this
     //          one (4), the flag fetch_add (8), and the memset of its flag
     //          (4) -> 32 bytes                     -> 8N + 32G
-    //   ops:   per tile, the same 5225 ops as register-tiling's step 1
-    //          (7*256 register scan + 1385 blockScan + 2048 to apply the
-    //          earlier threads' total), plus 1 op to build this tile's
-    //          partial op and 2048 to apply the earlier tiles' total
-    //          -> 7274 ops                          -> ~3.55N
+    //   ops:   per tile, (C-1)*256 for each thread's register scan, 1385 for
+    //          the blockScan, T to apply the earlier threads' total, 1 to
+    //          build this tile's partial op and T to apply the earlier tiles'
+    //          total -> 3T - 256 + 1386 ops (7274 at C = 8, ~3.55 per
+    //          element; 13418 at C = 16, ~3.28)
     const double G = gd, n = (double)numElements;
     const double blockScanOps = 8 * 129 + 129 + 224;
-    const double tileOps = 7 * BLOCK_DIM + blockScanOps +
+    const double tileOps = (COARSE_FACTOR - 1) * BLOCK_DIM + blockScanOps +
                            COARSE_FACTOR * BLOCK_DIM + 1 +
                            COARSE_FACTOR * BLOCK_DIM;
     double estBytes = 8.0 * n + 32.0 * G;

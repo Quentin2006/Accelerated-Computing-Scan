@@ -86,17 +86,26 @@ def build(timed: list[str]) -> None:
         subprocess.run(["make", "-s", "-C", kernel, "clean", "all"], check=True)
 
 
-def run_scan(kernel: str, op: str, n: int, *, record: bool) -> np.ndarray | None:
-    """Run ./scan.out and return its results (the last stdout line), or None if
-    it crashed.
+def run_scan(
+    kernel: str,
+    op: str,
+    n: int,
+    *,
+    record: bool,
+    binary: str = "./scan.out",
+    csv_path: str = CSV_NAME,
+) -> np.ndarray | None:
+    """Run <kernel>/<binary> and return its results (the last stdout line), or
+    None if it crashed.
 
-    record=True appends the timing to <kernel>/results.csv (via BENCH_CSV);
-    record=False leaves the CSV alone."""
+    record=True appends the timing to csv_path (via BENCH_CSV; a relative path
+    is inside <kernel>/, so the default is <kernel>/results.csv);
+    record=False leaves every CSV alone."""
     env = {**os.environ}
     if record:
-        env["BENCH_CSV"] = CSV_NAME
+        env["BENCH_CSV"] = csv_path
     result = subprocess.run(
-        ["./scan.out", str(n), "--op", op, "--input", INPUTS[op]],
+        [binary, str(n), "--op", op, "--input", INPUTS[op]],
         cwd=kernel,
         env=env,
         capture_output=True,
