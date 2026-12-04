@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include "../bench.cuh"
 
 // NOTE: we can use any bianary operator
 enum BINOP { ADD, SUB, MUL, DIV };
@@ -29,21 +30,26 @@ void scan(float *dst, const float *src, int N, enum BINOP op) {
   }
 }
 
-int main(void) {
+int main(int argc, char **argv) {
   float *src, *dst;
-  int numElements = 10;
-  int numBytes = sizeof(float) * numElements;
+  size_t numElements = bench::arg_n(argc, argv, 10);
+  size_t numBytes = sizeof(float) * numElements;
 
-  src = malloc(numBytes);
-  dst = malloc(numBytes);
+  src = (float *)malloc(numBytes);
+  dst = (float *)malloc(numBytes);
 
-  for (int i = 0; i < numElements; ++i)
+  for (size_t i = 0; i < numElements; ++i)
     src[i] = 1.0f;
 
-  scan(dst, src, numElements, ADD);
+  bench::Stats s = bench::time_cpu([&] { scan(dst, src, (int)numElements, ADD); });
+  bench::report("seq", "add", numElements, s,
+                bench::scan_min_bytes(numElements),
+                bench::scan_min_flops(numElements));
 
-  for (int i = 0; i < numElements; ++i)
-    printf("dst[%i] == %f\n", i, dst[i]);
+  if (numElements <= 20) {
+    for (size_t i = 0; i < numElements; ++i)
+      printf("dst[%zu] == %f\n", i, dst[i]);
+  }
 
   free(src);
   free(dst);

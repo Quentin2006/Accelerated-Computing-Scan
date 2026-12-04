@@ -3,7 +3,7 @@
 # dependencies = ["numpy", "matplotlib"]
 # ///
 """Graph every <kernel>/results.csv that exists: five figures in graphs/ that
-compare all kernels on add, and a runtime and bandwidth next to each
+compare all kernels on add, and a runtime, bandwidth, and roofline next to each
 implementation. If tile_sweep.py has written inter-block-scan/tile-sweep.csv,
 also graphs/tile-sweep.png: inter-block-scan's time against its tile size.
 
@@ -45,13 +45,16 @@ KERNELS = [
     "inter-block-scan",
 ]
 ALL_KERNELS = [REFERENCE, *KERNELS]
+# Implementations that get per-kernel figures (<kernel>/runtime.png and
+# <kernel>/roofline.png) when their CSV exists, without crowding graphs/.
+SOLO_KERNELS = ["seq", "naive"]
 CSV_NAME = "results.csv"
 GRAPH_DIR = "graphs"
 OP = "add"  # the only operator that is timed and graphed
 CMAP = "viridis_r"  # colour by N: light for small N, dark for large
 NEUTRAL = "0.35"  # roofline legend markers: colour there means N, so shape only
 # One colour per kernel, the same in every figure (matplotlib's tab10 cycle)
-COLORS = {kernel: f"C{i}" for i, kernel in enumerate(ALL_KERNELS)}
+COLORS = {kernel: f"C{i}" for i, kernel in enumerate([*ALL_KERNELS, *SOLO_KERNELS])}
 # One marker shape per kernel, the same in every figure: the roofline uses
 # colour for N, so shape is what distinguishes the kernels there.
 MARKERS = {
@@ -61,6 +64,8 @@ MARKERS = {
     "scan-scan-add": "D",
     "register-tiling": "X",
     "inter-block-scan": "P",
+    "seq": "v",
+    "naive": "*",
 }
 # How many distinct N the roofline plots: the smallest, the largest and evenly
 # spaced (in log N) sizes between. All of them would pile up in two columns.
@@ -95,6 +100,7 @@ class Row:
     min_ms: float
     stddev_ms: float
     flops: float
+    gbs: float
     gflops: float
     pct_peak_bw: float
     peak_gbs: float
@@ -509,6 +515,34 @@ def bandwidth_figure(series: dict[str, list[Row]], title: str) -> Figure:
     return fig
 
 
+def bandwidth_gbs_figure(series: dict[str, list[Row]], title: str) -> Figure:
+    """A useful-bandwidth panel in GB/s (for devices without peak specs, e.g. CPU)."""
+    fig, ax = single_panel()
+    fig.suptitle(f"{title}: useful bandwidth on {device_names(series)}")
+    draw_vs_n(
+        ax,
+        series,
+        y=lambda r: r.gbs,
+        ylabel="useful bandwidth (GB/s)",
+        log_y=False,
+    )
+    return fig
+
+
+def roofline_figure(
+    series: dict[str, list[Row]], title: str, extent: tuple[float, float] | None
+) -> Figure:
+    """A roofline panel with the shared N colour scale; `title` prefixes the
+    figure title, e.g. "add" or "register-tiling, add"."""
+    fig, ax = single_panel()
+    fig.suptitle(f"{title}: roofline on {device_names(series)}")
+    extras = draw_roofline(ax, series, extent)
+    add_legend(fig, series, extras, neutral=True)
+    if extent is not None:
+        add_colorbar(fig, extent)
+    return fig
+
+
 def write_shared_figures(
     series: dict[str, list[Row]], extent: tuple[float, float] | None
 ) -> None:
@@ -562,12 +596,7 @@ def write_shared_figures(
     add_legend(fig, others, [cub_line])
     save(fig, out / "vs-cub.png")
 
-    fig, ax = single_panel()
-    fig.suptitle(f"add: roofline on {device_names(series)}")
-    extras = draw_roofline(ax, series, extent)
-    add_legend(fig, series, extras, neutral=True)
-    if extent is not None:
-        add_colorbar(fig, extent)
+    fig = roofline_figure(series, "add", extent)
     save(fig, out / "roofline.png")
 
 
@@ -680,20 +709,27 @@ def write_kernel_figures(
     kernel: str,
     rows: list[Row],
     ylim: tuple[float, float] | None,
+    extent: tuple[float, float] | None,
 ) -> None:
-    """<kernel>/: runtime and bandwidth for that kernel alone, next to the
-    implementation. The runtime figures share one y-range across kernels."""
+    """<kernel>/: runtime, bandwidth, and roofline for that kernel alone, next to
+    the implementation. The runtime figures share one y-range and the roofline
+    figures share one N colour scale across kernels."""
     series = {kernel: rows}
     fig = runtime_figure(series, f"{kernel}, add", ylim)
     save(fig, Path(kernel) / "runtime.png")
-    fig = bandwidth_figure(series, f"{kernel}, add")
+    if machine_peaks(rows) is not None:
+        fig = bandwidth_figure(series, f"{kernel}, add")
+    else:
+        fig = bandwidth_gbs_figure(series, f"{kernel}, add")
     save(fig, Path(kernel) / "bandwidth.png")
+    fig = roofline_figure(series, f"{kernel}, add", extent)
+    save(fig, Path(kernel) / "roofline.png")
 
 
-def main() -> int:
-    """Graph every CSV that exists. 0 if anything was drawn, 1 if none was."""
+def load_series(kernels: list[str]) -> dict[str, list[Row]]:
+    """Load add rows from <kernel>/results.csv for each kernel that has them."""
     series: dict[str, list[Row]] = {}
-    for kernel in ALL_KERNELS:
+    for kernel in kernels:
         rows = load_results(kernel)
         if rows is None:
             print(f"skipping {kernel}: no rows in {kernel}/{CSV_NAME}")
@@ -703,15 +739,24 @@ def main() -> int:
             print(f"skipping {kernel}: no {OP} rows in {kernel}/{CSV_NAME}")
             continue
         series[kernel] = adds
+    return series
 
-    if series:
+
+def main() -> int:
+    """Graph every CSV that exists. 0 if anything was drawn, 1 if none was."""
+    series = load_series(ALL_KERNELS)
+    solo = load_series(SOLO_KERNELS)
+    combined = {**series, **solo}
+
+    if combined:
         # One N colour scale for the roofline, and one time scale for the
         # per-kernel runtime figures, so figures of different kernels compare.
-        extent = n_extent(series)
-        ylim = runtime_limits(series)
-        write_shared_figures(series, extent)
-        for kernel, rows in series.items():
-            write_kernel_figures(kernel, rows, ylim)
+        extent = n_extent(combined)
+        ylim = runtime_limits(combined)
+        if series:
+            write_shared_figures(series, extent)
+        for kernel, rows in combined.items():
+            write_kernel_figures(kernel, rows, ylim, extent)
     else:
         print(f"no {OP} rows in any {CSV_NAME} file")
 
