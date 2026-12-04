@@ -5,7 +5,10 @@
 """Graph every <kernel>/results.csv that exists: five figures in graphs/ that
 compare all kernels on add, and a runtime, bandwidth, and roofline next to each
 implementation. If tile_sweep.py has written inter-block-scan/tile-sweep.csv,
-also graphs/tile-sweep.png: inter-block-scan's time against its tile size.
+also graphs/tile-sweep.png: inter-block-scan's time against its tile size. If
+`tile_sweep.py --kernel register-tiling` has written
+register-tiling/tile-sweep.csv, also graphs/register-tiling-sweep.png:
+register-tiling's time over scan-scan-add's, one line per tile size.
 
 uv run graph.py   # write every figure for the CSVs that exist; exit 1 if
                   # there is nothing to graph
@@ -86,6 +89,15 @@ SWEEP_REFERENCES: dict[str, LineStyleType] = {REFERENCE: "--", "register-tiling"
 # drawn over only the runs with at least this many blocks. With fewer, launch
 # latency and one block's own scan are most of the time.
 CHAIN_BLOCKS = 64
+# The coarsening sweep (tile_sweep.py --kernel register-tiling):
+# register-tiling at several tile sizes, drawn as its time over
+# scan-scan-add's at the same N, to see whether the crossover tracks the tile.
+RT_SWEEP_KERNEL = "register-tiling"
+RT_SWEEP_CSV = Path(RT_SWEEP_KERNEL) / "tile-sweep.csv"
+RT_BASELINE = "scan-scan-add"
+# The RTX A2000's SMs. The CSVs name the device but don't record its SM count,
+# which the "one tile per SM" markers need.
+SM_COUNT = 26
 
 
 @dataclass(frozen=True)
@@ -141,12 +153,12 @@ class SweepRow:
     row: Row
 
 
-def load_sweep() -> list[SweepRow] | None:
-    """Every add row of the tile sweep's CSV, or None if it is missing or has
+def load_sweep(path: Path) -> list[SweepRow] | None:
+    """Every add row of a tile sweep's CSV, or None if it is missing or has
     none."""
-    if not SWEEP_CSV.exists():
+    if not path.exists():
         return None
-    with SWEEP_CSV.open(newline="") as f:
+    with path.open(newline="") as f:
         sweep = [
             SweepRow(
                 kernel=record["kernel"],
@@ -734,6 +746,108 @@ def tile_sweep_figure(sweep: list[SweepRow]) -> Figure:
     return fig
 
 
+def crossover(points: list[tuple[float, float]]) -> float | None:
+    """The smallest N from which every (N, ratio) point after it is below 1,
+    or None if even the largest N isn't."""
+    first: float | None = None
+    for n, ratio in sorted(points, reverse=True):
+        if ratio >= 1:
+            break
+        first = n
+    return first
+
+
+def coarsening_figure(sweep: list[SweepRow]) -> Figure:
+    """register-tiling's median time over scan-scan-add's at the same N, one
+    line per tile size. A dotted line in each colour marks the N at which that
+    tile size first puts one tile on every SM."""
+    fig, ax = single_panel()
+    device = device_names({"sweep": [s.row for s in sweep]})
+    fig.suptitle(
+        f"{RT_SWEEP_KERNEL}, add: time relative to {RT_BASELINE} by tile size on {device}"
+    )
+    ax.set_xscale("log")
+    ax.set_xlabel("N (elements)")
+    ax.set_ylabel(f"median time ÷ {RT_BASELINE}'s median time (same run)")
+
+    base = {
+        s.row.n: s.row.median_ms
+        for s in sweep
+        if s.kernel == RT_BASELINE and s.row.median_ms > 0
+    }
+    factors = sorted(
+        {
+            s.factor
+            for s in sweep
+            if s.kernel == RT_SWEEP_KERNEL and s.factor is not None
+        }
+    )
+    if not base or not factors:
+        no_data(ax, "coarsening sweep")
+        return fig
+    ax.axhline(1.0, color=NEUTRAL, linestyle="--", linewidth=1.5)
+
+    handles: list[Line2D] = []
+    for i, factor in enumerate(factors):
+        color = f"C{i}"
+        at = sorted(
+            (
+                s
+                for s in sweep
+                if s.kernel == RT_SWEEP_KERNEL
+                and s.factor == factor
+                and s.row.n in base
+                and s.row.median_ms > 0
+            ),
+            key=lambda s: s.row.n,
+        )
+        if not at:
+            continue
+        tile = factor * 256
+        points = [(s.row.n, s.row.median_ms / base[s.row.n]) for s in at]
+        ax.plot(
+            [n for n, _ in points],
+            [ratio for _, ratio in points],
+            marker=MARKERS[RT_SWEEP_KERNEL],
+            markersize=5,
+            linewidth=1.4,
+            color=color,
+        )
+        ax.axvline(SM_COUNT * tile, color=color, linestyle=":", linewidth=1)
+        cross = crossover(points)
+        if cross is None:
+            when = "never stays faster"
+        elif cross == points[0][0]:
+            when = "faster at every N"
+        else:
+            when = f"faster from N = {int(cross):,}"
+        print(f"{RT_SWEEP_KERNEL} C={factor} ({tile} per tile): {when}")
+        handles.append(
+            Line2D(
+                [],
+                [],
+                marker=MARKERS[RT_SWEEP_KERNEL],
+                color=color,
+                label=f"C = {factor} ({tile:,}/tile): {when}",
+            )
+        )
+
+    handles += [
+        Line2D(
+            [], [], linestyle="--", color=NEUTRAL, label=f"{RT_BASELINE} (ratio 1)"
+        ),
+        Line2D(
+            [],
+            [],
+            linestyle=":",
+            color=NEUTRAL,
+            label=f"one tile per SM: N = {SM_COUNT} × tile",
+        ),
+    ]
+    fig.legend(handles=handles, loc="outside right center", fontsize=9)
+    return fig
+
+
 def write_kernel_figures(
     kernel: str,
     rows: list[Row],
@@ -789,14 +903,24 @@ def main() -> int:
     else:
         print(f"no {OP} rows in any {CSV_NAME} file")
 
-    sweep = load_sweep()
+    sweep = load_sweep(SWEEP_CSV)
     if sweep is not None:
         Path(GRAPH_DIR).mkdir(parents=True, exist_ok=True)
         save(tile_sweep_figure(sweep), Path(GRAPH_DIR) / "tile-sweep.png")
     else:
         print(f"skipping the tile sweep: no {OP} rows in {SWEEP_CSV}")
 
-    if not series and sweep is None:
+    rt_sweep = load_sweep(RT_SWEEP_CSV)
+    if rt_sweep is not None:
+        Path(GRAPH_DIR).mkdir(parents=True, exist_ok=True)
+        save(
+            coarsening_figure(rt_sweep),
+            Path(GRAPH_DIR) / "register-tiling-sweep.png",
+        )
+    else:
+        print(f"skipping the coarsening sweep: no {OP} rows in {RT_SWEEP_CSV}")
+
+    if not combined and sweep is None and rt_sweep is None:
         print("nothing to graph")
         return 1
     return 0

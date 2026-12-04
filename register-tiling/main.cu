@@ -7,7 +7,16 @@
 #include "../common.cuh" // BINOP, binop, identity, CLI flags, output
 //#define SEG_SIZE 256
 #define BLOCK_DIM 256
+// elements per thread; a tile is COARSE_FACTOR * BLOCK_DIM elements. Override
+// at build time (make EXTRA=-DCOARSE_FACTOR=16); tile_sweep.py --kernel
+// register-tiling builds several this way.
+#ifndef COARSE_FACTOR
 #define COARSE_FACTOR 8
+#endif
+// buffer_s (C*256 floats), threadOps (256) and warpOps_s (8) must fit in the
+// 48 KB of static shared memory a block can have
+static_assert(COARSE_FACTOR >= 1 && COARSE_FACTOR <= 46,
+              "COARSE_FACTOR must be 1..46 (48 KB static shared memory)");
 #define WARP_SIZE 32
 #define NUM_WARPS (BLOCK_DIM/WARP_SIZE)
 
@@ -219,21 +228,22 @@ int main(int argc, char** argv) {
 		                                 args.op);
 	});
     // BENCH: credited work is the scan minimum (8N bytes, N-1 ops).
-    // Estimate, with S = 2048 elements per tile and G = gd tiles:
+    // Estimate, with C = COARSE_FACTOR, S = C*256 elements per tile (2048 at
+    // the default C = 8) and G = gd tiles:
     //   bytes: step 1 reads src and writes dst (8N) plus G totals (4G),
     //          step 2 reads and writes the totals (8G),
     //          step 3 reads and writes dst again (8N) plus one total per
     //          tile (4G)                              -> 16N + 16G
-    //   ops:   step 1, per tile: 7 ops per thread for the register scan
-    //          (7*256 = 1792), a 256-value blockScan (8 warp scans of 129
+    //   ops:   step 1, per tile: C-1 ops per thread for the register scan
+    //          ((C-1)*256), a 256-value blockScan (8 warp scans of 129
     //          ops, a 129-op scan of warp totals, 7*32 = 224 adds = 1385),
-    //          then 8 ops per thread to apply the earlier threads' total
-    //          (2048) -> 5225 ops (~2.55 per element). Step 2 does
+    //          then C ops per thread to apply the earlier threads' total
+    //          (C*256) -> 5225 ops at C = 8 (~2.55 per element). Step 2 does
     //          ceil(G/256) blockScans plus 257 carry ops per chunk, and step 3
     //          does N - S ops                         -> ~3.55N
     const double G = gd, n = (double)numElements;
     const double blockScanOps = 8 * 129 + 129 + 224;
-    const double tileOps = 7 * BLOCK_DIM + blockScanOps +
+    const double tileOps = (COARSE_FACTOR - 1) * BLOCK_DIM + blockScanOps +
                            COARSE_FACTOR * BLOCK_DIM;
     const double chunks = (gd + BLOCK_DIM - 1) / BLOCK_DIM;
     double estBytes = 16.0 * n + 16.0 * G;

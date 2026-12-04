@@ -125,29 +125,41 @@ Naive is left out of the list (it's O(N²), so it would take far too long at the
 by hand with a small N. Runs happen one at a time so they don't share the GPU and skew each
 other's timings.
 
-## Tile-size sweep (inter-block-scan)
+## Tile-size sweeps (inter-block-scan, register-tiling)
 
-inter-block-scan's blocks hand their running total down a chain, one after another, so its
-runtime should be about (number of blocks) × (time per hand-off). [`tile_sweep.py`](tile_sweep.py)
-tests that by timing it at several tile sizes (`COARSE_FACTOR` × 256 elements per block):
+[`tile_sweep.py`](tile_sweep.py) builds a coarsened kernel at several tile sizes
+(`COARSE_FACTOR` × 256 elements per block) and times each one, with reference kernels timed at
+the same N in the same run. It sweeps one of two kernels:
+
+- **inter-block-scan** (the default). Its blocks hand their running total down a chain, one
+  after another, so its runtime should be about (number of blocks) × (time per hand-off).
+  Factors 4 8 16 24 32 46, timed at 2047, 65535, 1048575 and 16777215, with CUB and
+  register-tiling as references.
+- **register-tiling** (`--kernel register-tiling`). Below about 10⁵ elements it is slower than
+  scan-scan-add, because its 2,048-element tiles put the work on fewer SMs. If that is the
+  cause, the crossover N should grow in proportion to the tile size. Factors 1 2 4 8 16 32,
+  timed at the main sweep's sizes from 255 up (27 sizes), with CUB and scan-scan-add as
+  references. Powers of two also give gcd(C, 32)-way shared-memory bank conflicts in the
+  per-thread loops, which grow with C.
 
 ```bash
-uv run tile_sweep.py                                 # COARSE_FACTOR = 4 8 16 24 32 46
+uv run tile_sweep.py                                 # inter-block-scan
+uv run tile_sweep.py --kernel register-tiling        # register-tiling
 uv run tile_sweep.py --factors 8 16 --sizes 1048575  # fewer builds and sizes
 ```
 
-For each `COARSE_FACTOR` it builds `inter-block-scan/scan-cf<C>.out` next to `scan.out`
+For each `COARSE_FACTOR` it builds `<kernel>/scan-cf<C>.out` next to `scan.out`
 (`make EXTRA=-DCOARSE_FACTOR=<C> TARGET=scan-cf<C>.out`; plain `make` still builds the
-default, 16), checks it against CUB on all four operators at that tile's edges (1, tile − 1,
-tile, tile + 1, 2 × tile + 1 and 64 × tile + 1), then times `add` at a few fixed N (default
-2047, 65535, 1048575 and 16777215). CUB and register-tiling are timed at the same N in the same
-run, as references. A tile size that fails a check is not timed, and the exit status is 1.
-`COARSE_FACTOR` can be at most 46: the tile and the per-thread totals have to fit in 48 KB of
-static shared memory.
+default, 16 for inter-block-scan and 8 for register-tiling), checks it against CUB on all four
+operators at that tile's edges (1, tile − 1, tile, tile + 1, 2 × tile + 1, 64 × tile + 1 and
+256 × tile + 1, where register-tiling's `scanBlockTotals` starts a second chunk), then times
+`add`. A tile size that fails a check is not timed, and the exit status is 1.
+`COARSE_FACTOR` can be at most 46 in both kernels: the tile and the per-thread totals have to
+fit in 48 KB of static shared memory.
 
-Everything goes to one CSV, `inter-block-scan/tile-sweep.csv`, which each run replaces. It
-has the usual columns plus `coarse_factor` and `tile` (blank for the reference kernels). The
-`results.csv` files `bench.py` writes are not touched.
+Each kernel's sweep goes to one CSV, `<kernel>/tile-sweep.csv`, which each run of that sweep
+replaces. It has the usual columns plus `coarse_factor` and `tile` (blank for the reference
+kernels). The `results.csv` files `bench.py` writes are not touched.
 
 ## Launch overhead
 
@@ -177,7 +189,8 @@ uv run graph.py   # every figure below; exit 1 if there is nothing to graph
 Each figure's title names the GPU (or CPU for `seq`). Five figures in `graphs/` put every
 kernel on one panel, and each `<kernel>/` directory gets a `runtime.png`, `bandwidth.png`,
 and `roofline.png` next to the implementation. If `inter-block-scan/tile-sweep.csv` exists,
-`graphs/tile-sweep.png` is drawn too.
+`graphs/tile-sweep.png` is drawn too, and if `register-tiling/tile-sweep.csv` exists,
+`graphs/register-tiling-sweep.png`.
 
 The colour and shape of a kernel are the same in every figure: CUB blue circle, Kogge-Stone
 orange square, Kogge-Stone-double-buffering green triangle, scan-scan-add red diamond,
@@ -191,6 +204,7 @@ register-tiling purple cross, inter-block-scan brown plus.
 | `graphs/vs-cub.png` | Each kernel's median time divided by CUB's at the same N. Below the dashed 1-line means faster than CUB; the shape of the curve shows where a kernel wins or loses. |
 | `graphs/roofline.png` | The roofline: x is the minimum ops per estimated byte (`flops / est_bytes`), y is useful GFLOP/s, the dashed roof is the machine's `min(peak GFLOP/s, peak GB/s × AI)`, colour is N (one shared log scale, light for small N and dark for large) and marker shape is the kernel. Two legends sit to the right: the kernels' shapes with the ceiling and ridge, and below it each plotted N in its colour. Only 12 distinct N are plotted (the smallest, the largest and 10 evenly spaced in log N between), since every size would pile up in two columns. Dotted vertical lines mark the two intensities the kernels are built to: 1/16 FLOP/B for the three-launch kernels (16N bytes) and 1/8 for the one-pass scans, CUB and inter-block-scan (8N bytes). Small N sit left of their line, where the N−1 op count and per-block overheads still count. The x axis runs from 0.02 FLOP/B to just past the ridge point, which is marked with an x; the legend states both peaks and the ridge. |
 | `graphs/tile-sweep.png` | From `tile_sweep.py`: inter-block-scan's median time against tile size, one line per N, with the same error bars as the runtime figures. Each N's CUB time (dashed) and register-tiling time (dotted) are horizontal lines in its colour. The dash-dot line is the hand-off model, time = blocks × one fitted time per hand-off (the geometric mean of time ÷ blocks over runs with at least 64 blocks), drawn only where it applies. Data on the model line means the chain of hand-offs sets the runtime; where the data levels off above it, something else does (launch latency, or one block's own scan at small N). |
+| `graphs/register-tiling-sweep.png` | From `tile_sweep.py --kernel register-tiling`: register-tiling's median time divided by scan-scan-add's at the same N, timed in the same run, one line per tile size. Below the dashed 1-line register-tiling is faster. Each legend entry gives the N from which that tile size stays faster. A dotted line in each colour marks N = 26 × tile, where that tile size first has one tile per SM (26 is the RTX A2000's SM count, set in `graph.py` because the CSVs don't record it). If the crossover is set by how evenly the SMs are loaded, each line should cross 1 a little to the right of its dotted line, and the crossovers should double with the tile size. |
 | `<kernel>/runtime.png` | That kernel's median time against N (N > 1) alone. All five share one y-range, so the kernels compare by flipping between the figures. |
 | `<kernel>/bandwidth.png` | That kernel's useful bandwidth as % of peak (on the same 0–100 % axis as `graphs/bandwidth.png`), or in GB/s for `seq` on the CPU. |
 | `<kernel>/roofline.png` | That kernel's roofline alone, using the same N colour scale, ceiling (when device peaks exist), ridge point, and `16N` / `8N` intensity lines as `graphs/roofline.png`. |
