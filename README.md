@@ -149,6 +149,22 @@ Everything goes to one CSV, `inter-block-scan/tile-sweep.csv`, which each run re
 has the usual columns plus `coarse_factor` and `tile` (blank for the reference kernels). The
 `results.csv` files `bench.py` writes are not touched.
 
+## Launch overhead
+
+[`launch-overhead/`](launch-overhead/main.cu) times empty kernels with the same `time_gpu`
+as the scans (warm-up, L2 flush, cudaEvents; 200 repetitions), to measure the fixed cost
+that every scan pays regardless of N:
+
+```bash
+cd launch-overhead && make && ./launch.out
+```
+
+It prints three things: 1 to 4 back-to-back `<<<1, 256>>>` launches, with the fitted cost
+of each extra launch (what a three-launch scan pays over a one-kernel scan); a 4-byte
+`cudaMemsetAsync` plus one launch (inter-block-scan's reset-then-scan pattern); and one
+launch with 1 to 65,536 empty blocks, with the cost per extra block. Nothing is written to a
+CSV and it is not part of `bench.py`.
+
 ## Graphs
 
 [`graph.py`](graph.py) reads the CSVs `bench.py` wrote and draws the graphs. It needs no GPU
@@ -173,7 +189,7 @@ register-tiling purple cross, inter-block-scan brown plus.
 | `graphs/bandwidth.png` | Useful GB/s — the minimum 8N bytes any scan must move, over the median time — as a percentage of the GPU's peak DRAM bandwidth, on a fixed 0–100 % axis. Counting only the minimum work keeps kernels comparable no matter how much extra traffic they create; the line that tops out highest uses the GPU's memory system best. |
 | `graphs/per-element.png` | Median time per element, in ns, against N. The floor is the time to move one float in and one float out; anything above it is per-element overhead (extra passes, block scans, barriers). |
 | `graphs/vs-cub.png` | Each kernel's median time divided by CUB's at the same N. Below the dashed 1-line means faster than CUB; the shape of the curve shows where a kernel wins or loses. |
-| `graphs/roofline.png` | The roofline: x is the minimum ops per estimated byte (`flops / est_bytes`), y is useful GFLOP/s, the dashed roof is the machine's `min(peak GFLOP/s, peak GB/s × AI)`, colour is N (one shared log scale, ticked at the smallest, middle and largest N on the colourbar) and marker shape is the kernel. Only 12 distinct N are plotted (the smallest, the largest and 10 evenly spaced in log N between), since every size would pile up in two columns. Dotted vertical lines mark the two intensities the kernels are built to: 1/16 FLOP/B for the three-launch kernels (16N bytes) and 1/8 for the one-pass scans, CUB and inter-block-scan (8N bytes). Small N sit left of their line, where the N−1 op count and per-block overheads still count. The x axis runs from 0.02 FLOP/B to just past the ridge point, which is marked with an x; the legend states both peaks and the ridge. |
+| `graphs/roofline.png` | The roofline: x is the minimum ops per estimated byte (`flops / est_bytes`), y is useful GFLOP/s, the dashed roof is the machine's `min(peak GFLOP/s, peak GB/s × AI)`, colour is N (one shared log scale, light for small N and dark for large) and marker shape is the kernel. Two legends sit to the right: the kernels' shapes with the ceiling and ridge, and below it each plotted N in its colour. Only 12 distinct N are plotted (the smallest, the largest and 10 evenly spaced in log N between), since every size would pile up in two columns. Dotted vertical lines mark the two intensities the kernels are built to: 1/16 FLOP/B for the three-launch kernels (16N bytes) and 1/8 for the one-pass scans, CUB and inter-block-scan (8N bytes). Small N sit left of their line, where the N−1 op count and per-block overheads still count. The x axis runs from 0.02 FLOP/B to just past the ridge point, which is marked with an x; the legend states both peaks and the ridge. |
 | `graphs/tile-sweep.png` | From `tile_sweep.py`: inter-block-scan's median time against tile size, one line per N, with the same error bars as the runtime figures. Each N's CUB time (dashed) and register-tiling time (dotted) are horizontal lines in its colour. The dash-dot line is the hand-off model, time = blocks × one fitted time per hand-off (the geometric mean of time ÷ blocks over runs with at least 64 blocks), drawn only where it applies. Data on the model line means the chain of hand-offs sets the runtime; where the data levels off above it, something else does (launch latency, or one block's own scan at small N). |
 | `<kernel>/runtime.png` | That kernel's median time against N (N > 1) alone. All five share one y-range, so the kernels compare by flipping between the figures. |
 | `<kernel>/bandwidth.png` | That kernel's useful bandwidth as % of peak, on the same fixed 0–100 % axis as `graphs/bandwidth.png`. |

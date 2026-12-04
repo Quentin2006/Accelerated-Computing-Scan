@@ -19,7 +19,7 @@ import csv
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import matplotlib
 
@@ -28,7 +28,6 @@ matplotlib.use("Agg")  # no display needed: write the figures to files
 import matplotlib.pyplot as plt  # after matplotlib.use: only the Agg backend
 import numpy as np
 from matplotlib.axes import Axes
-from matplotlib.cm import ScalarMappable
 from matplotlib.colors import LogNorm
 from matplotlib.figure import Figure
 from matplotlib.lines import Line2D
@@ -249,9 +248,12 @@ def draw_intensities(ax: Axes) -> None:
 
 
 def draw_roofline(
-    ax: Axes, series: dict[str, list[Row]], extent: tuple[float, float] | None
+    ax: Axes,
+    series: dict[str, list[Row]],
+    extent: tuple[float, float] | None,
+    sizes: set[float],
 ) -> list[Line2D]:
-    """A few distinct N > 1 on add (roofline_sizes): x is the minimum ops per
+    """The add rows at `sizes` (roofline_sizes): x is the minimum ops per
     estimated byte moved, colour means N, marker shape means kernel. Dotted
     lines mark the two intensities the kernels are built to.
 
@@ -261,7 +263,6 @@ def draw_roofline(
     ax.set_xlabel("arithmetic intensity (FLOP/B, estimated traffic)")
     ax.set_ylabel("useful GFLOP/s")
 
-    sizes = roofline_sizes(series)
     points: list[Row] = []
     if extent is not None:
         norm = LogNorm(vmin=extent[0], vmax=extent[1])
@@ -398,18 +399,35 @@ def n_extent(series: dict[str, list[Row]]) -> tuple[float, float] | None:
     return (lo, hi) if lo < hi else (lo / 2, hi * 2)
 
 
-def add_colorbar(fig: Figure, extent: tuple[float, float]) -> None:
-    """N colour scale beside the panel, ticked at its smallest, middle and largest N."""
-    bar = fig.colorbar(
-        ScalarMappable(norm=LogNorm(vmin=extent[0], vmax=extent[1]), cmap=CMAP),
-        ax=list(fig.axes),
-        label="N (elements)",
+def add_size_legend(
+    fig: Figure, sizes: set[float], extent: tuple[float, float]
+) -> None:
+    """One legend entry per N the roofline plots, smallest first, in the
+    colour its points have (the same log scale over extent), so each size
+    reads off exactly instead of from a gradient."""
+    norm = LogNorm(vmin=extent[0], vmax=extent[1])
+    cmap = matplotlib.colormaps[CMAP]
+    handles = [
+        Line2D(
+            [],
+            [],
+            linestyle="none",
+            marker="o",
+            markersize=7,
+            markerfacecolor=cmap(norm(n)),
+            markeredgecolor="0.2",  # so the palest yellow still shows
+            markeredgewidth=0.5,
+            label=f"{int(n):,}",
+        )
+        for n in sorted(sizes)
+    ]
+    fig.legend(
+        handles=handles,
+        loc="outside right lower",
+        fontsize=8,
+        title="N (elements)",
+        title_fontsize=9,
     )
-    ticks = [extent[0], float(np.sqrt(extent[0] * extent[1])), extent[1]]
-    bar.minorticks_off()  # its log minor labels would pile onto ours
-    bar.set_ticks(ticks)
-    bar.set_ticklabels([f"{tick:,.0f}" for tick in ticks])
-    bar.ax.tick_params(labelsize=8)
 
 
 def add_runtime_note(fig: Figure) -> None:
@@ -418,11 +436,17 @@ def add_runtime_note(fig: Figure) -> None:
 
 
 def add_legend(
-    fig: Figure, series: dict[str, list[Row]], extra: list[Line2D], *, neutral: bool = False
+    fig: Figure,
+    series: dict[str, list[Row]],
+    extra: list[Line2D],
+    *,
+    neutral: bool = False,
+    loc: Literal["outside right center", "outside right upper"] = "outside right center",
 ) -> None:
     """One legend beside the panel: inside an axes it would cover the data.
 
-    `neutral` greys the kernel markers, for the roofline where colour means N."""
+    `neutral` greys the kernel markers, for the roofline where colour means N.
+    `loc` moves it, for the roofline, which stacks a second legend under it."""
     handles = [
         Line2D(
             [],
@@ -439,9 +463,9 @@ def add_legend(
         return
     fig.legend(
         handles=handles + extra,
-        # centre height, not top: a legend at the top would run into the
-        # figure title
-        loc="outside right center",
+        # centre height by default, not top: a legend at the top can run
+        # into the figure title
+        loc=loc,
         fontsize=9,
         title=None
         if not handles
@@ -564,10 +588,13 @@ def write_shared_figures(
 
     fig, ax = single_panel()
     fig.suptitle(f"add: roofline on {device_names(series)}")
-    extras = draw_roofline(ax, series, extent)
-    add_legend(fig, series, extras, neutral=True)
+    sizes = roofline_sizes(series)
+    extras = draw_roofline(ax, series, extent, sizes)
+    # two legends down the right: the kernels (shape) and ceiling at the
+    # top, the N each colour stands for below them
+    add_legend(fig, series, extras, neutral=True, loc="outside right upper")
     if extent is not None:
-        add_colorbar(fig, extent)
+        add_size_legend(fig, sizes, extent)
     save(fig, out / "roofline.png")
 
 
