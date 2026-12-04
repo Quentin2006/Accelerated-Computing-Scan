@@ -171,13 +171,13 @@ CSV and it is not part of `bench.py`.
 and no `nvcc`, so it runs wherever the CSVs are committed.
 
 ```bash
-uv run graph.py   # the 17 PNGs (18 with the tile sweep); exit 1 if there is nothing to graph
+uv run graph.py   # every figure below; exit 1 if there is nothing to graph
 ```
 
-Each figure's title names the GPU. There are 17 timing PNGs: five in `graphs/` that put every
-kernel on one panel, and a `runtime.png` and `bandwidth.png` in each `<kernel>/` directory next
-to the implementation. If `inter-block-scan/tile-sweep.csv` exists, `graphs/tile-sweep.png` is
-drawn too.
+Each figure's title names the GPU (or CPU for `seq`). Five figures in `graphs/` put every
+kernel on one panel, and each `<kernel>/` directory gets a `runtime.png`, `bandwidth.png`,
+and `roofline.png` next to the implementation. If `inter-block-scan/tile-sweep.csv` exists,
+`graphs/tile-sweep.png` is drawn too.
 
 The colour and shape of a kernel are the same in every figure: CUB blue circle, Kogge-Stone
 orange square, Kogge-Stone-double-buffering green triangle, scan-scan-add red diamond,
@@ -192,7 +192,8 @@ register-tiling purple cross, inter-block-scan brown plus.
 | `graphs/roofline.png` | The roofline: x is the minimum ops per estimated byte (`flops / est_bytes`), y is useful GFLOP/s, the dashed roof is the machine's `min(peak GFLOP/s, peak GB/s × AI)`, colour is N (one shared log scale, light for small N and dark for large) and marker shape is the kernel. Two legends sit to the right: the kernels' shapes with the ceiling and ridge, and below it each plotted N in its colour. Only 12 distinct N are plotted (the smallest, the largest and 10 evenly spaced in log N between), since every size would pile up in two columns. Dotted vertical lines mark the two intensities the kernels are built to: 1/16 FLOP/B for the three-launch kernels (16N bytes) and 1/8 for the one-pass scans, CUB and inter-block-scan (8N bytes). Small N sit left of their line, where the N−1 op count and per-block overheads still count. The x axis runs from 0.02 FLOP/B to just past the ridge point, which is marked with an x; the legend states both peaks and the ridge. |
 | `graphs/tile-sweep.png` | From `tile_sweep.py`: inter-block-scan's median time against tile size, one line per N, with the same error bars as the runtime figures. Each N's CUB time (dashed) and register-tiling time (dotted) are horizontal lines in its colour. The dash-dot line is the hand-off model, time = blocks × one fitted time per hand-off (the geometric mean of time ÷ blocks over runs with at least 64 blocks), drawn only where it applies. Data on the model line means the chain of hand-offs sets the runtime; where the data levels off above it, something else does (launch latency, or one block's own scan at small N). |
 | `<kernel>/runtime.png` | That kernel's median time against N (N > 1) alone. All five share one y-range, so the kernels compare by flipping between the figures. |
-| `<kernel>/bandwidth.png` | That kernel's useful bandwidth as % of peak, on the same fixed 0–100 % axis as `graphs/bandwidth.png`. |
+| `<kernel>/bandwidth.png` | That kernel's useful bandwidth as % of peak (on the same 0–100 % axis as `graphs/bandwidth.png`), or in GB/s for `seq` on the CPU. |
+| `<kernel>/roofline.png` | That kernel's roofline alone, using the same N colour scale, ceiling (when device peaks exist), ridge point, and `16N` / `8N` intensity lines as `graphs/roofline.png`. |
 
 Every N in the CSV except N = 1 is plotted (a single element times launch overhead, not
 throughput). Log axes get plain-number tick labels, and minor ticks stay unlabelled.
