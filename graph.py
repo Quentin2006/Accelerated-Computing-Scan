@@ -38,25 +38,26 @@ from matplotlib.ticker import FuncFormatter, LogLocator, NullFormatter, NullLoca
 from matplotlib.typing import LineStyleType
 
 REFERENCE = "cub"  # library scan the others are checked against
+# Slide approaches: all 7 in graphs/runtime.png, and the 6 GPU ones in graphs/roofline.png.
 KERNELS = [
-    # "naive", # slow
-    "kogge-stone",
+    "naive",
     "kogge-stone-double-buffering",
     "scan-scan-add",
     "register-tiling",
     "inter-block-scan",
 ]
 ALL_KERNELS = [REFERENCE, *KERNELS]
-# Implementations that get per-kernel figures (<kernel>/runtime.png and
-# <kernel>/roofline.png) when their CSV exists, without crowding graphs/.
-SOLO_KERNELS = ["seq", "naive"]
+RUNTIME_KERNELS = ["seq", *ALL_KERNELS]
+# Implementations that still get per-kernel figures (<kernel>/runtime.png,
+# bandwidth.png, roofline.png) without being plotted in graphs/.
+SOLO_KERNELS = ["kogge-stone"]
 CSV_NAME = "results.csv"
 GRAPH_DIR = "graphs"
 OP = "add"  # the only operator that is timed and graphed
 CMAP = "viridis_r"  # colour by N: light for small N, dark for large
 NEUTRAL = "0.35"  # roofline legend markers: colour there means N, so shape only
 # One colour per kernel, the same in every figure (matplotlib's tab10 cycle)
-COLORS = {kernel: f"C{i}" for i, kernel in enumerate([*ALL_KERNELS, *SOLO_KERNELS])}
+COLORS = {kernel: f"C{i}" for i, kernel in enumerate([*RUNTIME_KERNELS, *SOLO_KERNELS])}
 # One marker shape per kernel, the same in every figure: the roofline uses
 # colour for N, so shape is what distinguishes the kernels there.
 MARKERS = {
@@ -585,45 +586,47 @@ def roofline_figure(
 
 
 def write_shared_figures(
-    series: dict[str, list[Row]], extent: tuple[float, float] | None
+    gpu_series: dict[str, list[Row]],
+    runtime_series: dict[str, list[Row]],
+    extent: tuple[float, float] | None,
 ) -> None:
-    """graphs/: the five figures that put every kernel on one panel."""
+    """graphs/: the five figures that put the slide kernels on one panel."""
     out = Path(GRAPH_DIR)
     out.mkdir(parents=True, exist_ok=True)
 
-    fig = runtime_figure(series, "add")
-    add_legend(fig, series, [])
+    fig = runtime_figure(runtime_series, "add")
+    add_legend(fig, runtime_series, [])
     save(fig, out / "runtime.png")
 
-    fig = bandwidth_figure(series, "add")
-    add_legend(fig, series, [])
+    fig = bandwidth_figure(gpu_series, "add")
+    add_legend(fig, gpu_series, [])
     save(fig, out / "bandwidth.png")
 
     fig, ax = single_panel()
-    fig.suptitle(f"add: time per element on {device_names(series)}")
+    fig.suptitle(f"add: time per element on {device_names(runtime_series)}")
     draw_vs_n(
         ax,
-        series,
+        runtime_series,
         y=lambda r: r.median_ms * 1e6 / r.n,
         ylabel="time per element (ns)",
     )
-    add_legend(fig, series, [])
+    add_legend(fig, runtime_series, [])
     save(fig, out / "per-element.png")
 
     # CUB itself is only the dashed ratio-1 line, not a plotted series, so it
     # leaves the legend's markers to the kernels that are plotted.
     cub = {
         r.n: r.median_ms
-        for r in series.get(REFERENCE, [])
+        for r in gpu_series.get(REFERENCE, [])
         if r.n > 1 and r.median_ms > 0
     }
     others = {
         kernel: [r for r in rows if r.n > 1 and r.median_ms > 0 and r.n in cub]
-        for kernel, rows in series.items()
+        for kernel, rows in runtime_series.items()
         if kernel != REFERENCE
     }
     fig, ax = single_panel()
-    fig.suptitle(f"add: time relative to CUB on {device_names(series)}")
+    fig.suptitle(f"add: time relative to CUB on {device_names(runtime_series)}")
     draw_vs_n(
         ax,
         others,
@@ -637,7 +640,7 @@ def write_shared_figures(
     add_legend(fig, others, [cub_line])
     save(fig, out / "vs-cub.png")
 
-    fig = roofline_figure(series, "add", extent)
+    fig = roofline_figure(gpu_series, "add", extent)
     save(fig, out / "roofline.png")
 
 
@@ -887,17 +890,18 @@ def load_series(kernels: list[str]) -> dict[str, list[Row]]:
 
 def main() -> int:
     """Graph every CSV that exists. 0 if anything was drawn, 1 if none was."""
-    series = load_series(ALL_KERNELS)
+    gpu_series = load_series(ALL_KERNELS)
+    runtime_series = load_series(RUNTIME_KERNELS)
     solo = load_series(SOLO_KERNELS)
-    combined = {**series, **solo}
+    combined = {**runtime_series, **solo}
 
     if combined:
         # One N colour scale for the roofline, and one time scale for the
         # per-kernel runtime figures, so figures of different kernels compare.
         extent = n_extent(combined)
         ylim = runtime_limits(combined)
-        if series:
-            write_shared_figures(series, extent)
+        if gpu_series or runtime_series:
+            write_shared_figures(gpu_series, runtime_series, extent)
         for kernel, rows in combined.items():
             write_kernel_figures(kernel, rows, ylim, extent)
     else:
@@ -921,6 +925,7 @@ def main() -> int:
         print(f"skipping the coarsening sweep: no {OP} rows in {RT_SWEEP_CSV}")
 
     if not combined and sweep is None and rt_sweep is None:
+    if not combined and sweep is None:
         print("nothing to graph")
         return 1
     return 0
